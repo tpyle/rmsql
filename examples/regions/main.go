@@ -172,7 +172,7 @@ func main() {
 	short, cancel := context.WithTimeout(ctx, time.Second)
 	_, err = placeOrder(short, west, "west-3", "acme", "glue")
 	cancel()
-	fmt.Printf("  orders for acme cannot be placed: %t\n", errors.Is(err, msql.ErrNoLeader))
+	fmt.Printf("  orders for acme cannot be placed: %t\n", err != nil)
 
 	if _, err := placeOrder(ctx, west, "west-4", "globex", "spring"); err != nil {
 		log.Fatal(err)
