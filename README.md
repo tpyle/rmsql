@@ -52,7 +52,6 @@ go run ./examples/regions
 - A tenant cannot be moved to another region.
 - Every site stores the data of every region it follows.
 - Losing a region is handled by hand, with `Takeover` and `Refollow`.
-- The directory lists one address per region.
 
 See the [wiki](wiki/Home.md) for details.
 

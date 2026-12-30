@@ -14,8 +14,8 @@ Every region has its own msql cluster:
 
 The **global cluster** has every site as a voter. It holds data shared by
 all regions. rmsql keeps its directory there: which region each tenant
-lives in (`Assign`, `HomeOf`) and where each region's cluster can be
-reached.
+lives in (`Assign`, `HomeOf`) and where each region's sites can be
+reached. A region is found as long as one of its sites answers.
 
 ## Databases
 
