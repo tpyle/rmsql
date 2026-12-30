@@ -64,4 +64,15 @@ take it over instead.
 
 ## Afterwards
 
-The region now has one voter, in another region.
+The region now has one voter. If that site is lost, the region is lost
+with it, so give it more voters soon. On two sites close to the one that
+took the region over, after they have followed the region again:
+
+```go
+err := other.Refollow(ctx, "east")
+err = other.Promote(ctx, "east")
+```
+
+With three voters the region survives the loss of one. Its data now
+lives where those sites are: writes to it are fast there, and the
+region's name no longer says where it runs.

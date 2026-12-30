@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -558,4 +559,139 @@ func TestSeveralSitesPerRegion(t *testing.T) {
 	if st, err := west.lead(ctx, "east"); err != nil || len(st.addrs) != 3 {
 		t.Fatalf("lead: %+v, %v", st, err)
 	}
+}
+
+// TestPromote gives a region that was taken over three voters again and
+// then loses the site that took it over.
+func TestPromote(t *testing.T) {
+	for _, disk := range []bool{true, false} {
+		name := "memory"
+		if disk {
+			name = "disk"
+		}
+		t.Run(name, func(t *testing.T) { promote(t, disk) })
+	}
+}
+
+func promote(t *testing.T, disk bool) {
+	ctx := testCtx(t)
+	var sites []*Site
+	for i, name := range []string{"east-1", "west-1", "west-2", "west-3"} {
+		cfg := testConfig(strings.SplitN(name, "-", 2)[0])
+		cfg.Name = name
+		if disk {
+			cfg.DataDir = t.TempDir()
+			cfg.Bind = freeAddrs(t)
+		}
+		var global []string
+		if i > 0 {
+			global = []string{sites[0].Addr(GlobalCluster)}
+		}
+		if i > 1 {
+			cfg.HomeJoin = []string{sites[1].Addr("west")}
+		}
+		site, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = site.Close() })
+		if err := site.JoinGlobal(ctx, global...); err != nil {
+			t.Fatal(err)
+		}
+		sites = append(sites, site)
+	}
+	east, west := sites[0], sites[1:]
+	if err := east.Follow(ctx, "west"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range west {
+		if err := s.Follow(ctx, "east"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := east.Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, east, "east-1", "acme", "anvil"); err != nil {
+		t.Fatal(err)
+	}
+	eastVoters := func(via *Site) (voters []string) {
+		for _, m := range mustMembers(t, via.Node("east")) {
+			if m.Voter {
+				voters = append(voters, m.ID)
+			}
+		}
+		sort.Strings(voters)
+		return voters
+	}
+
+	if err := west[0].Promote(ctx, "west"); err == nil {
+		t.Fatal("a site votes in its own region already")
+	}
+	if err := east.Promote(ctx, "north"); err == nil {
+		t.Fatal("an unknown region must be reported")
+	}
+
+	if !disk {
+		// Without a takeover: a site of another region becomes a voter.
+		if err := west[0].Promote(ctx, "east"); err != nil {
+			t.Fatal(err)
+		}
+		if got := eastVoters(east); len(got) != 2 || got[1] != "west-1" {
+			t.Fatalf("voters of east: %v", got)
+		}
+		if st, err := east.lead(ctx, "east"); err != nil || len(st.addrs) != 2 {
+			t.Fatalf("lead: %+v, %v", st, err)
+		}
+		if _, err := placeOrder(ctx, west[0], "west-1", "acme", "glue"); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := orders(ctx, mustRegion(t, west[0], "east")); err != nil || n != 2 {
+			t.Fatalf("got %d, %v", n, err)
+		}
+		return
+	}
+
+	for _, s := range west {
+		eventually(t, "the order to reach "+s.Name(), func() bool {
+			n, err := orders(ctx, mustRegion(t, s, "east"))
+			return err == nil && n == 1
+		})
+	}
+	if err := east.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := west[0].Takeover(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	// A copy from before the takeover cannot be promoted.
+	if err := west[1].Promote(ctx, "east"); err == nil || !strings.Contains(err.Error(), "follow the region again") {
+		t.Fatalf("got %v", err)
+	}
+	for _, s := range west[1:] {
+		if err := s.Refollow(ctx, "east"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Promote(ctx, "east"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := eastVoters(west[0]); strings.Join(got, " ") != "west-1 west-2 west-3" {
+		t.Fatalf("voters of east: %v", got)
+	}
+	if st, err := west[2].lead(ctx, "east"); err != nil || len(st.addrs) != 3 {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+
+	// The site that took the region over is lost. The region carries on.
+	if err := west[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, west[1], "west-2", "acme", "glue"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the order to reach west-3", func() bool {
+		n, err := orders(ctx, mustRegion(t, west[2], "east"))
+		return err == nil && n == 2
+	})
 }
