@@ -299,7 +299,9 @@ func TestTakeover(t *testing.T) {
 	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	_, err = placeOrder(short, west, "west-1", "acme", "glue")
 	cancel()
-	if !errors.Is(err, msql.ErrNoLeader) {
+	// Which of the two it is depends on whether west has noticed the loss
+	// by the time the deadline passes.
+	if !errors.Is(err, msql.ErrNoLeader) && !errors.Is(err, msql.ErrTimeout) {
 		t.Fatalf("got %v", err)
 	}
 	eventually(t, "west to refuse bounded reads of east", func() bool {
