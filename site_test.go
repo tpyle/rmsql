@@ -320,6 +320,9 @@ func TestTakeover(t *testing.T) {
 	if err := south.Takeover(ctx, "south"); err == nil {
 		t.Fatal("a site cannot take over its own region")
 	}
+	if err := south.Takeover(ctx, "east"); err == nil || !strings.Contains(err.Error(), "holds a copy from before") {
+		t.Fatalf("a region taken over a moment ago must not be taken over from an old copy: got %v", err)
+	}
 	if id, _ := west.Node("east").Leader(); id != "west-1" {
 		eventually(t, "west to lead east's cluster", func() bool {
 			id, _ := west.Node("east").Leader()
@@ -360,8 +363,199 @@ func TestTakeover(t *testing.T) {
 		}
 	}
 	// The directory names the site that leads the region now.
-	addr, epoch, err := south.lead(ctx, "east")
-	if err != nil || epoch != 1 || addr != west.Addr("east") {
-		t.Fatalf("lead: %q, %d, %v", addr, epoch, err)
+	st, err := south.lead(ctx, "east")
+	if err != nil || st.epoch != 1 || st.holder != "west-1" || len(st.addrs) != 1 || st.addrs[0] != west.Addr("east") ||
+		st.clusterID != west.Node("east").ClusterID() {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+
+	// The lost site returns with its old data. It is told that the
+	// region moved on, and does not become a way to reach the region.
+	returned, err := Open(configs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = returned.Close() })
+	err = returned.JoinGlobal(ctx)
+	if err == nil || !strings.Contains(err.Error(), "different cluster") {
+		t.Fatalf("got %v", err)
+	}
+	st, err = south.lead(ctx, "east")
+	if err != nil || len(st.addrs) != 1 || st.addrs[0] != west.Addr("east") {
+		t.Fatalf("lead after the old site returned: %+v, %v", st, err)
+	}
+	if _, err := placeOrder(ctx, south, "south-2", "acme", "tape"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := orders(ctx, returned.Home()); err != nil || n != 3 {
+		t.Fatalf("the returned site has %d orders, %v; it must not receive new ones", n, err)
+	}
+}
+
+// TestTakeoverResumes finishes a takeover that was claimed in the
+// directory and then interrupted, and checks that another site's claim in
+// between is noticed.
+func TestTakeoverResumes(t *testing.T) {
+	ctx := testCtx(t)
+	var configs []Config
+	for _, region := range []string{"east", "west", "south"} {
+		cfg := testConfig(region)
+		cfg.DataDir = t.TempDir()
+		cfg.Bind = freeAddrs(t)
+		configs = append(configs, cfg)
+	}
+	sites, err := startSites(ctx, configs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	east, west, south := sites["east"], sites["west"], sites["south"]
+	if err := east.Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, east, "east-1", "acme", "anvil"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Site{west, south} {
+		eventually(t, "the order to reach "+s.Name(), func() bool {
+			n, err := orders(ctx, mustRegion(t, s, "east"))
+			return err == nil && n == 1
+		})
+	}
+	if err := east.Close(); err != nil {
+		t.Fatal(err)
+	}
+	global, _ := west.Global()
+	claim := func(site string) {
+		t.Helper()
+		if _, err := global.ExecContext(ctx, "UPDATE regions SET epoch = epoch + 1, holder = ?, cluster_id = '' WHERE region = 'east'", site); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// West claimed the region and stopped before continuing it.
+	claim("west-1")
+	if err := south.Refollow(ctx, "east"); err == nil || !strings.Contains(err.Error(), "being taken over by site west-1") {
+		t.Fatalf("got %v", err)
+	}
+	// South gave up its copy above, so it cannot take over either.
+	if err := south.Takeover(ctx, "east"); err == nil || !strings.Contains(err.Error(), "does not follow") {
+		t.Fatalf("got %v", err)
+	}
+	if err := west.Takeover(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := west.lead(ctx, "east")
+	if err != nil || st.epoch != 1 || st.holder != "west-1" || st.clusterID != west.Node("east").ClusterID() {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+	if n, err := orders(ctx, mustRegion(t, west, "east")); err != nil || n != 1 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	if err := south.Follow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, south, "south-1", "acme", "rope"); err != nil {
+		t.Fatal(err)
+	}
+
+	// West takes over once more, as it would after a restart during
+	// which it does not hold the region's node; this time another site
+	// claims the region before west has published.
+	claim("west-1")
+	if err := west.drop("east"); err != nil {
+		t.Fatal(err)
+	}
+	claim("south-1")
+	if err := west.Takeover(ctx, "east"); err == nil || !strings.Contains(err.Error(), "does not follow") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// TestSeveralSitesPerRegion checks that a region with several sites is
+// found through any of them.
+func TestSeveralSitesPerRegion(t *testing.T) {
+	ctx := testCtx(t)
+	var east []*Site
+	for _, name := range []string{"east-1", "east-2", "east-3"} {
+		cfg := testConfig("east")
+		cfg.Name = name
+		var global []string
+		if len(east) > 0 {
+			cfg.HomeJoin = []string{east[0].Addr("east")}
+			global = []string{east[0].Addr(GlobalCluster)}
+		}
+		site, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = site.Close() })
+		if err := site.JoinGlobal(ctx, global...); err != nil {
+			t.Fatal(err)
+		}
+		east = append(east, site)
+	}
+	st, err := east[2].lead(ctx, "east")
+	if err != nil || len(st.addrs) != 3 || st.epoch != 0 || st.clusterID != east[0].Node("east").ClusterID() {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+	if err := east[1].Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, east[1], "east-1", "acme", "anvil"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The site that started the region is gone. The other two still
+	// commit writes, and a new region finds them.
+	if err := east[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	west, err := Open(testConfig("west"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = west.Close() })
+	if err := west.JoinGlobal(ctx, east[1].Addr(GlobalCluster)); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Follow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if region, err := placeOrder(ctx, west, "west-1", "acme", "glue"); err != nil || region != "east" {
+		t.Fatalf("got %q, %v", region, err)
+	}
+	if n, err := orders(ctx, east[2].Home()); err != nil || n != 2 {
+		eventually(t, "the order to reach east-3", func() bool {
+			n, err := orders(ctx, east[2].Home())
+			return err == nil && n == 2
+		})
+	}
+	var voters int
+	for _, m := range mustMembers(t, east[1].Node("east")) {
+		if m.Voter {
+			voters++
+		}
+	}
+	if voters != 3 {
+		t.Fatalf("east's cluster has %d voters", voters)
+	}
+
+	// A site that starts a second cluster under a taken region name is
+	// told so.
+	stray := testConfig("east")
+	stray.Name = "east-9"
+	other, err := Open(stray)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := other.JoinGlobal(ctx, east[1].Addr(GlobalCluster)); err == nil || !strings.Contains(err.Error(), "different cluster") {
+		t.Fatalf("got %v", err)
+	}
+	if st, err := west.lead(ctx, "east"); err != nil || len(st.addrs) != 3 {
+		t.Fatalf("lead: %+v, %v", st, err)
 	}
 }

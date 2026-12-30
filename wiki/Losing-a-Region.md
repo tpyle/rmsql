@@ -39,10 +39,29 @@ Before you take a region over, know this:
   person has to decide the region is not coming back.
 - **Only one site wins.** If several sites try, the directory lets one
   succeed and the others get an error.
-- **Erase the old sites.** Sites of the lost region that return with
-  their old data cannot reach the continued cluster, but they still
-  serve the old data to anything attached to them. Erase their data
-  directories before starting them again.
+- **Only a current copy can take over.** A site that still holds a copy
+  from before an earlier takeover is refused until it has called
+  `Refollow`.
+- **Erase the old sites.** A site of the lost region that returns with
+  its old data is refused by `JoinGlobal`, with an error saying the
+  region is held by a different cluster. It cannot reach the continued
+  cluster and other sites are never sent to it. Its own database still
+  holds the old data, so erase its data directory before starting it
+  again.
 
-The region now has one voter, in another region. Add voters to it as you
-would to any msql cluster.
+Until the other sites have called `Refollow` they cannot read new data of
+the region or write to it.
+
+## If a takeover is interrupted
+
+A takeover has two steps: the site claims the region in the directory,
+then continues it. If the program stops in between, no site can follow
+the region. Call `Takeover` again on the same site, also after a restart,
+and it finishes what it started.
+
+If that site is lost too, another site that still follows the region can
+take it over instead.
+
+## Afterwards
+
+The region now has one voter, in another region.

@@ -20,16 +20,28 @@ import (
 // of which region each tenant lives in.
 const GlobalCluster = "global"
 
-// directory is the schema of the global cluster's own tables: which
-// region each tenant lives in, and where each region's cluster can be
-// reached. A region's epoch counts how often its cluster was taken over
-// after a loss. A takeover is claimed by raising it, which is what lets
-// only one of several sites take a region over.
+// directory is the schema of the global cluster's own tables.
+//
+// tenant_homes records which region each tenant lives in.
+//
+// regions has one row per region. cluster_id is the identity of the msql
+// cluster that holds the region's data now. epoch counts how often the
+// region was taken over after a loss and holder names the site that did
+// so last; a takeover is claimed by raising the epoch, which is what lets
+// only one of several sites take a region over. While a takeover is under
+// way cluster_id is empty.
+//
+// region_sites lists the addresses at which sites that vote in a region's
+// cluster can be reached, with the identity of the cluster each belongs
+// to. Only rows that carry the region's current identity count, so a site
+// of a cluster that was given up is never handed out.
 var directory = msql.Migration{
 	Version: 1,
 	Name:    "directory",
 	SQL: `CREATE TABLE tenant_homes(tenant TEXT PRIMARY KEY, region TEXT NOT NULL);
-		CREATE TABLE region_leads(region TEXT PRIMARY KEY, epoch INTEGER NOT NULL, addr TEXT NOT NULL)`,
+		CREATE TABLE regions(region TEXT PRIMARY KEY, epoch INTEGER NOT NULL, holder TEXT NOT NULL, cluster_id TEXT NOT NULL);
+		CREATE TABLE region_sites(region TEXT NOT NULL, site TEXT NOT NULL, addr TEXT NOT NULL, cluster_id TEXT NOT NULL,
+			PRIMARY KEY(region, site))`,
 }
 
 // ErrNoHome means a tenant has not been assigned to a region.
@@ -169,9 +181,11 @@ func (s *Site) drop(cluster string) error {
 // the cluster. The global cluster only accepts writes while a majority of
 // all sites is reachable, and every write to it crosses regions.
 //
-// Joining also announces the site's region in the directory, if no other
-// site of the region has done so, which is how sites of other regions
-// find it.
+// Joining also announces the site in the directory, which is how sites of
+// other regions find its region. It fails when the directory says the
+// region's data is held by a different cluster than the one this site is
+// a member of: the region was taken over while the site was away, or
+// unrelated sites use the same region name.
 func (s *Site) JoinGlobal(ctx context.Context, addrs ...string) error {
 	role := msql.WithBootstrap()
 	if len(addrs) > 0 {
@@ -180,45 +194,99 @@ func (s *Site) JoinGlobal(ctx context.Context, addrs ...string) error {
 	if err := s.open(GlobalCluster, role, msql.WithMigrations(directory)); err != nil {
 		return err
 	}
-	global, _ := s.Global()
-	_, err := global.ExecContext(ctx, "INSERT OR IGNORE INTO region_leads(region, epoch, addr) VALUES(?, 0, ?)",
-		s.cfg.Region, s.Addr(s.cfg.Region))
+	return s.announce(ctx)
+}
+
+const upsertSite = `INSERT INTO region_sites(region, site, addr, cluster_id) VALUES(?, ?, ?, ?)
+	ON CONFLICT(region, site) DO UPDATE SET addr = excluded.addr, cluster_id = excluded.cluster_id`
+
+// announce records the site as a voter of its own region's cluster. The
+// first site of a region also records the cluster as the region's.
+func (s *Site) announce(ctx context.Context) error {
+	region := s.cfg.Region
+	home, global := s.node(region), s.node(GlobalCluster)
+	if home == nil || global == nil {
+		return errors.New("rmsql: site is closed")
+	}
+	id := home.ClusterID()
+	_, err := global.ExecBatch(ctx,
+		msql.Statement{SQL: "INSERT OR IGNORE INTO regions(region, epoch, holder, cluster_id) VALUES(?, 0, '', ?)", Args: []any{region, id}},
+		msql.Statement{SQL: upsertSite, Args: []any{region, s.cfg.Name, home.Addr(), id}},
+	)
 	if err != nil {
-		return fmt.Errorf("rmsql: announce region %q: %w", s.cfg.Region, err)
+		return fmt.Errorf("rmsql: announce site %s: %w", s.cfg.Name, err)
+	}
+	st, err := s.lead(ctx, region)
+	if err != nil {
+		return err
+	}
+	if st.clusterID != id {
+		return fmt.Errorf("rmsql: region %q is held by a different cluster than the one site %s belongs to; if the region was taken over, erase this site's data", region, s.cfg.Name)
 	}
 	return nil
 }
 
-// lead returns where a region's cluster can be reached and its epoch. It
-// asks for an answer that reflects every completed takeover, since acting
-// on an outdated one would connect to a cluster that was given up.
-func (s *Site) lead(ctx context.Context, region string) (addr string, epoch int, err error) {
+// regionState is a region's entry in the directory.
+type regionState struct {
+	epoch     int
+	holder    string
+	clusterID string
+	// addrs are the addresses of the sites that vote in the region's
+	// current cluster.
+	addrs []string
+}
+
+// lead returns a region's entry in the directory. It asks for an answer
+// that reflects every completed takeover, since acting on an outdated one
+// would connect to a cluster that was given up.
+func (s *Site) lead(ctx context.Context, region string) (regionState, error) {
+	var st regionState
 	global, err := s.Global()
 	if err != nil {
-		return "", 0, err
+		return st, err
 	}
 	ctx = msql.WithConsistency(ctx, msql.ReadLinearizable)
-	err = global.QueryRowContext(ctx, "SELECT addr, epoch FROM region_leads WHERE region = ?", region).Scan(&addr, &epoch)
+	err = global.QueryRowContext(ctx, "SELECT epoch, holder, cluster_id FROM regions WHERE region = ?", region).
+		Scan(&st.epoch, &st.holder, &st.clusterID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, fmt.Errorf("rmsql: no site has announced region %q", region)
+		return st, fmt.Errorf("rmsql: no site has announced region %q", region)
 	}
-	return addr, epoch, err
+	if err != nil || st.clusterID == "" {
+		return st, err
+	}
+	rows, err := global.QueryContext(ctx, "SELECT addr FROM region_sites WHERE region = ? AND cluster_id = ? ORDER BY site", region, st.clusterID)
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var addr string
+		if err := rows.Scan(&addr); err != nil {
+			return st, err
+		}
+		st.addrs = append(st.addrs, addr)
+	}
+	return st, rows.Err()
 }
 
 // Follow makes the site a non-voting replica of another region's cluster,
-// which it finds through the directory. Afterwards the site reads that
-// region's data locally, as far behind as MaxStaleness allows, and its
-// writes to that data travel to the region that owns it.
+// which it finds through the directory; any one of the region's sites
+// being reachable is enough. Afterwards the site reads that region's data
+// locally, as far behind as MaxStaleness allows, and its writes to that
+// data travel to the region that owns it.
 func (s *Site) Follow(ctx context.Context, region string) error {
 	if region == s.cfg.Region || region == GlobalCluster {
 		return fmt.Errorf("rmsql: site %s cannot follow %q", s.cfg.Name, region)
 	}
-	addr, _, err := s.lead(ctx, region)
+	st, err := s.lead(ctx, region)
 	if err != nil {
 		return err
 	}
+	if len(st.addrs) == 0 {
+		return fmt.Errorf("rmsql: region %q is being taken over by site %s; try again when it has finished", region, st.holder)
+	}
 	return s.open(region,
-		msql.WithJoin(addr),
+		msql.WithJoin(st.addrs...),
 		msql.WithNonVoter(),
 		msql.WithMaxStaleness(s.cfg.MaxStaleness),
 		msql.WithMigrations(s.cfg.Schema...),
@@ -234,7 +302,9 @@ func (s *Site) Follow(ctx context.Context, region string) error {
 // before using them again.
 //
 // The directory decides who takes over: of several sites that try at the
-// same time, one succeeds. It cannot tell a lost region from one that is
+// same time, one succeeds. A takeover that was interrupted after it was
+// claimed is finished by calling Takeover again on the same site, also
+// after a restart. The directory cannot tell a lost region from one that is
 // merely cut off, and a region that is cut off keeps accepting writes
 // from its own sites. Those writes, and any that had not reached this
 // site, are lost. Taking over is therefore a decision for a person.
@@ -242,34 +312,73 @@ func (s *Site) Takeover(ctx context.Context, region string) error {
 	if s.cfg.DataDir == "" {
 		return errors.New("rmsql: a site that keeps its data in memory cannot take over a region")
 	}
-	if s.node(region) == nil || region == s.cfg.Region || region == GlobalCluster {
-		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+	if region == s.cfg.Region || region == GlobalCluster {
+		return fmt.Errorf("rmsql: site %s cannot take over %q", s.cfg.Name, region)
 	}
-	global, err := s.Global()
+	global := s.node(GlobalCluster)
+	if global == nil {
+		return fmt.Errorf("rmsql: site %s has not joined the global cluster", s.cfg.Name)
+	}
+	st, err := s.lead(ctx, region)
 	if err != nil {
 		return err
 	}
-	_, epoch, err := s.lead(ctx, region)
-	if err != nil {
-		return err
+	// A takeover this site claimed earlier and did not finish is carried
+	// on with; the claim is not made twice.
+	if resumed := st.holder == s.cfg.Name && st.clusterID == ""; !resumed {
+		node := s.node(region)
+		if node == nil {
+			return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+		}
+		// A copy of a cluster the region has left behind lacks whatever
+		// was written since.
+		if node.ClusterID() != st.clusterID {
+			return fmt.Errorf("rmsql: region %q was taken over by site %s; site %s holds a copy from before and has to follow the region again", region, st.holder, s.cfg.Name)
+		}
+		_, err := global.DB().ExecContext(ctx,
+			"UPDATE regions SET epoch = epoch + 1, holder = ?, cluster_id = '' WHERE region = ? AND epoch = ?",
+			s.cfg.Name, region, st.epoch)
+		if err != nil {
+			return fmt.Errorf("rmsql: claim region %q: %w", region, err)
+		}
+		claimed, err := s.lead(ctx, region)
+		if err != nil {
+			return err
+		}
+		if claimed.epoch != st.epoch+1 || claimed.holder != s.cfg.Name || claimed.clusterID != "" {
+			return fmt.Errorf("rmsql: region %q was taken over by site %s", region, claimed.holder)
+		}
+		st = claimed
 	}
-	// Claim the next epoch. The address is the one the node has now and
-	// keeps, since its port is fixed.
-	res, err := global.ExecContext(ctx, "UPDATE region_leads SET epoch = ?, addr = ? WHERE region = ? AND epoch = ?",
-		epoch+1, s.Addr(region), region, epoch)
-	if err != nil {
-		return fmt.Errorf("rmsql: claim region %q: %w", region, err)
-	}
-	if n, _ := res.RowsAffected(); n != 1 {
-		return fmt.Errorf("rmsql: region %q was taken over by another site", region)
-	}
-	if err := s.drop(region); err != nil {
-		return err
+	if s.node(region) != nil {
+		if err := s.drop(region); err != nil {
+			return err
+		}
 	}
 	if err := msql.Recover(s.nodeOptions(region)...); err != nil {
 		return fmt.Errorf("rmsql: take over region %q: %w", region, err)
 	}
-	return s.open(region, msql.WithMigrations(s.cfg.Schema...))
+	if err := s.open(region, msql.WithMigrations(s.cfg.Schema...)); err != nil {
+		return err
+	}
+	// Publish the continued cluster. Until this is done no site can
+	// follow the region.
+	node := s.node(region)
+	_, err = global.ExecBatch(ctx,
+		msql.Statement{SQL: "UPDATE regions SET cluster_id = ? WHERE region = ? AND epoch = ? AND holder = ?",
+			Args: []any{node.ClusterID(), region, st.epoch, s.cfg.Name}},
+		msql.Statement{SQL: upsertSite, Args: []any{region, s.cfg.Name, node.Addr(), node.ClusterID()}},
+	)
+	if err != nil {
+		return fmt.Errorf("rmsql: publish the takeover of region %q: %w", region, err)
+	}
+	if st, err = s.lead(ctx, region); err != nil {
+		return err
+	}
+	if st.clusterID != node.ClusterID() {
+		return fmt.Errorf("rmsql: region %q was taken over by site %s while this site was taking it over", region, st.holder)
+	}
+	return nil
 }
 
 // Refollow reconnects the site to a region after another site took it

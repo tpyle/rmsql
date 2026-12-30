@@ -29,26 +29,40 @@ msql cluster per region plus one global cluster. Module:
 - Each cluster's shared secret is `Config.Secret + "/" + cluster`, so a
   node pointed at the wrong cluster's address is refused.
 - The global cluster holds the directory (migration `directory`):
-  `tenant_homes(tenant, region)` and `region_leads(region, epoch, addr)`.
+  `tenant_homes(tenant, region)`,
+  `regions(region, epoch, holder, cluster_id)` and
+  `region_sites(region, site, addr, cluster_id)`. A region is defined by
+  the msql cluster identity in `regions.cluster_id`; only `region_sites`
+  rows with that identity are handed out (`Site.lead`). This is what
+  keeps a returning site of a given-up cluster from being used as a join
+  address: a node without state adopts the identity of whichever cluster
+  answers it, so a stale address would make a follower join the old
+  cluster. `announce` (in `JoinGlobal`) fails for a site whose home node
+  has another identity than the region's.
 - `HomeOf` reads the local copy and confirms a miss with a linearizable
   read. A follower learns of a commit only from the leader's next
   message, and during an election that takes long enough for a
   just-assigned tenant to look unassigned.
-- `Takeover` claims the region in the directory first, with a
-  compare-and-set on `epoch`, then runs `msql.Recover` on the site's
-  replica. The claim is what stops two sites from both continuing the
-  same region. If `Recover` fails after the claim, the directory points
-  at a site that does not lead the region; there is no rollback yet.
+- `Takeover` has two steps. It claims the region with a compare-and-set
+  on `epoch`, setting `holder` and clearing `cluster_id`; then it runs
+  `msql.Recover` on the site's replica, opens it and publishes the new
+  identity and its address. The claim stops two sites from both
+  continuing the same region. While `cluster_id` is empty nobody can
+  follow the region; `Takeover` on the holder resumes instead of
+  claiming again. A site may only claim when its copy has the region's
+  current identity: a copy from before an earlier takeover lacks the
+  writes made since (the test caught exactly this).
+- Results are checked by reading the row back, not with `RowsAffected`.
 - Fencing after a takeover comes from msql's cluster identity
   (msql v0.4.0): `Recover` gives the cluster a new identity, so replicas
   and former voters with the old one cannot connect. That is why other
   sites must `Refollow`, which erases their copy and joins again.
 - Takeover is manual on purpose: the directory cannot tell a lost region
   from a partitioned one that still accepts writes.
-- Known gap: `region_leads` has one address per region, the site that
-  announced it first (or took it over). Several sites per region work
-  for voting (`Config.HomeJoin`), but followers find the region only
-  through that one address.
+- Known gaps: sites are never removed from `region_sites`; a region
+  that was taken over has a single voter and there is no call to add
+  voters from another region; a site restarted with its data has to call
+  `JoinGlobal` and `Follow` again in the same way as at first start.
 
 ## Conventions
 
