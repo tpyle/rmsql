@@ -9,8 +9,8 @@
   for good stays listed as a way to reach its region. Others skip it when
   it does not answer, so this only costs a moment when following a
   region.
-- **A region that was taken over has one voter**, the site that took it
-  over. rmsql has no call yet to make a site of another region a voter.
+- **A voter cannot be turned back into a replica**, and a site cannot
+  stop following a region.
 - **Takeover is manual**, and can lose writes. See
   [Losing a region](Losing-a-Region.md).
 - **Region names** must not be `global`, and a site's name must be unique

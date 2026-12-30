@@ -10,7 +10,7 @@ msql cluster per region plus one global cluster. Module:
 | Path | Purpose |
 |---|---|
 | `doc.go` | Package documentation. |
-| `site.go` | Everything: `Config`, `Site`, `Open`, `JoinGlobal`, `Follow`, `Takeover`, `Refollow`, the database accessors and the tenant directory (`Assign`, `HomeOf`, `For`). |
+| `site.go` | Everything: `Config`, `Site`, `Open`, `JoinGlobal`, `Follow`, `Promote`, `Takeover`, `Refollow`, the database accessors and the tenant directory (`Assign`, `HomeOf`, `For`). |
 | `site_test.go` | Integration tests with real nodes on loopback, and the helpers `startSites`, `placeOrder`, `countOrders`. |
 | `bench_test.go` | Benchmarks. |
 | `examples/regions/` | Three regions in one process. |
@@ -59,9 +59,14 @@ msql cluster per region plus one global cluster. Module:
   sites must `Refollow`, which erases their copy and joins again.
 - Takeover is manual on purpose: the directory cannot tell a lost region
   from a partitioned one that still accepts writes.
-- Known gaps: sites are never removed from `region_sites`; a region
-  that was taken over has a single voter and there is no call to add
-  voters from another region; a site restarted with its data has to call
+- `Promote` restarts the site's replica without `msql.WithNonVoter` and
+  with `msql.WithJoin`: a node with state announces itself again when it
+  starts, and msql's leader changes the role of a known node ID on such
+  a join. That happens in the background after `msql.Open` returned, so
+  `Promote` polls `Members` until the node votes, then lists the site in
+  `region_sites`. No msql change was needed.
+- Known gaps: sites are never removed from `region_sites`; a voter
+  cannot be demoted and a region cannot be unfollowed; a site restarted with its data has to call
   `JoinGlobal` and `Follow` again in the same way as at first start.
 
 ## Conventions

@@ -11,6 +11,9 @@ Every region has its own msql cluster:
   needs only them, so it does not wait for another region.
 - Sites of other regions that `Follow` it are non-voting replicas. They
   hold a copy of the data and never slow the region's writes down.
+- `Promote` turns such a replica into a voter. Use it to give a region
+  voters again after it was taken over, not to spread a region's voters
+  far apart: every write waits for a majority of them.
 
 The **global cluster** has every site as a voter. It holds data shared by
 all regions. rmsql keeps its directory there: which region each tenant

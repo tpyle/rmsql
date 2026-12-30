@@ -381,6 +381,71 @@ func (s *Site) Takeover(ctx context.Context, region string) error {
 	return nil
 }
 
+// Promote makes the site a voter of a region it follows. The region's
+// writes then need a majority that includes this site's vote, so promote
+// sites that are close to the region's other voters.
+//
+// Its main use is after a takeover, which leaves a region with a single
+// voter: promoting two more sites lets the region survive the loss of
+// one again.
+func (s *Site) Promote(ctx context.Context, region string) error {
+	node := s.node(region)
+	if node == nil || region == s.cfg.Region || region == GlobalCluster {
+		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+	}
+	st, err := s.lead(ctx, region)
+	if err != nil {
+		return err
+	}
+	if len(st.addrs) == 0 || node.ClusterID() != st.clusterID {
+		return fmt.Errorf("rmsql: region %q was taken over by site %s; site %s has to follow the region again first", region, st.holder, s.cfg.Name)
+	}
+	// A node asks for its role when it starts, so it is started again,
+	// this time asking to vote.
+	if err := s.drop(region); err != nil {
+		return err
+	}
+	err = s.open(region,
+		msql.WithJoin(st.addrs...),
+		msql.WithMaxStaleness(s.cfg.MaxStaleness),
+		msql.WithMigrations(s.cfg.Schema...),
+	)
+	if err != nil {
+		return err
+	}
+	node = s.node(region)
+	for !votes(node) {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("rmsql: promote site %s in region %q: %w", s.cfg.Name, region, ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	global := s.node(GlobalCluster)
+	if global == nil {
+		return errors.New("rmsql: site is closed")
+	}
+	_, err = global.DB().ExecContext(ctx, upsertSite, region, s.cfg.Name, node.Addr(), node.ClusterID())
+	if err != nil {
+		return fmt.Errorf("rmsql: announce site %s as a voter of region %q: %w", s.cfg.Name, region, err)
+	}
+	return nil
+}
+
+// votes reports whether the node is a voter of its cluster.
+func votes(n *msql.Node) bool {
+	members, err := n.Members()
+	if err != nil {
+		return false
+	}
+	for _, m := range members {
+		if m.ID == n.ID() {
+			return m.Voter
+		}
+	}
+	return false
+}
+
 // Refollow reconnects the site to a region after another site took it
 // over. The site discards its copy of the region's data and fetches it
 // again from the site that leads the region now.
