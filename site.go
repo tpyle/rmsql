@@ -1,0 +1,423 @@
+package rmsql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/tpyle/msql"
+)
+
+// GlobalCluster is the name of the cluster that every site votes in. It
+// holds the data that is shared by all regions, including the directory
+// of which region each tenant lives in.
+const GlobalCluster = "global"
+
+// directory is the schema of the global cluster's own tables: which
+// region each tenant lives in, and where each region's cluster can be
+// reached. A region's epoch counts how often its cluster was taken over
+// after a loss. A takeover is claimed by raising it, which is what lets
+// only one of several sites take a region over.
+var directory = msql.Migration{
+	Version: 1,
+	Name:    "directory",
+	SQL: `CREATE TABLE tenant_homes(tenant TEXT PRIMARY KEY, region TEXT NOT NULL);
+		CREATE TABLE region_leads(region TEXT PRIMARY KEY, epoch INTEGER NOT NULL, addr TEXT NOT NULL)`,
+}
+
+// ErrNoHome means a tenant has not been assigned to a region.
+var ErrNoHome = errors.New("rmsql: tenant has no home region")
+
+// Name returns the site's name.
+func (s *Site) Name() string { return s.cfg.Name }
+
+// HomeRegion returns the name of the region the site runs in.
+func (s *Site) HomeRegion() string { return s.cfg.Region }
+
+// Config describes one site: one instance of the program in one region.
+type Config struct {
+	// Name identifies the site. It is the node ID of the site in every
+	// cluster it takes part in, so it must be unique among all sites.
+	Name string
+	// Region is the region the site runs in. The site votes in that
+	// region's cluster and only follows the others.
+	Region string
+	// HomeJoin lists addresses of sites already in the home region's
+	// cluster. When empty the site starts that cluster.
+	HomeJoin []string
+	// Schema is applied to every regional cluster. All sites pass the
+	// same list.
+	Schema []msql.Migration
+	// Secret authenticates sites to each other. Each cluster derives its
+	// own secret from it, so that a node given the address of the wrong
+	// cluster is refused instead of joining it.
+	Secret string
+	// MaxStaleness bounds reads of other regions' data; see
+	// msql.WithMaxStaleness. Zero means no bound.
+	MaxStaleness time.Duration
+	// DataDir is where the site keeps its data, one directory per cluster
+	// below it. When empty everything is kept in memory and a region
+	// cannot be taken over by this site.
+	DataDir string
+	// Bind returns the address the node of the given cluster listens on.
+	// Every node needs a port of its own. Nil lets the system pick ports,
+	// which is only suitable for sites that keep their data in memory.
+	Bind func(cluster string) string
+	// Options are added to every node the site opens, for example
+	// timeouts.
+	Options []msql.Option
+	// Logger receives the logs of all nodes. Nil means slog.Default.
+	Logger *slog.Logger
+}
+
+// Site is one instance of the program. It holds one msql node per
+// cluster: a voting node in the cluster of its own region and in the
+// global cluster, and a non-voting replica of every other region it
+// follows. Writes to data of the site's own region are committed inside
+// the region; everything else is readable locally and written through the
+// region that owns it.
+type Site struct {
+	cfg Config
+
+	mu    sync.RWMutex
+	nodes map[string]*msql.Node
+}
+
+// Open starts a site and makes it a voting member of its region's
+// cluster. The site does not see other regions or shared data until
+// JoinGlobal and then Follow have been called.
+func Open(cfg Config) (*Site, error) {
+	switch {
+	case cfg.Name == "":
+		return nil, errors.New("rmsql: a site needs a name")
+	case cfg.Region == "" || cfg.Region == GlobalCluster:
+		return nil, fmt.Errorf("rmsql: %q is not a valid region name", cfg.Region)
+	}
+	s := &Site{cfg: cfg, nodes: make(map[string]*msql.Node)}
+	role := msql.WithBootstrap()
+	if len(cfg.HomeJoin) > 0 {
+		role = msql.WithJoin(cfg.HomeJoin...)
+	}
+	if err := s.open(cfg.Region, role, msql.WithMigrations(cfg.Schema...)); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// nodeOptions returns the options of the site's node for one cluster.
+func (s *Site) nodeOptions(cluster string) []msql.Option {
+	opts := []msql.Option{
+		msql.WithNodeID(s.cfg.Name),
+		msql.WithSharedSecret(s.cfg.Secret + "/" + cluster),
+	}
+	if s.cfg.Logger != nil {
+		opts = append(opts, msql.WithLogger(s.cfg.Logger.With("cluster", cluster)))
+	}
+	if s.cfg.DataDir == "" {
+		opts = append(opts, msql.WithInMemory())
+	} else {
+		opts = append(opts, msql.WithDataDir(s.dataDir(cluster)))
+	}
+	bind := "127.0.0.1:0"
+	if s.cfg.Bind != nil {
+		bind = s.cfg.Bind(cluster)
+	}
+	return append(append(opts, msql.WithBindAddr(bind)), s.cfg.Options...)
+}
+
+func (s *Site) dataDir(cluster string) string { return filepath.Join(s.cfg.DataDir, cluster) }
+
+// open starts the site's node for one cluster.
+func (s *Site) open(cluster string, extra ...msql.Option) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodes == nil {
+		return errors.New("rmsql: site is closed")
+	}
+	if _, ok := s.nodes[cluster]; ok {
+		return fmt.Errorf("rmsql: site %s already takes part in cluster %q", s.cfg.Name, cluster)
+	}
+	node, err := msql.Open(append(s.nodeOptions(cluster), extra...)...)
+	if err != nil {
+		return fmt.Errorf("rmsql: site %s, cluster %q: %w", s.cfg.Name, cluster, err)
+	}
+	s.nodes[cluster] = node
+	return nil
+}
+
+// drop closes the site's node for one cluster and forgets it.
+func (s *Site) drop(cluster string) error {
+	s.mu.Lock()
+	node := s.nodes[cluster]
+	delete(s.nodes, cluster)
+	s.mu.Unlock()
+	if node == nil {
+		return fmt.Errorf("rmsql: site %s takes no part in cluster %q", s.cfg.Name, cluster)
+	}
+	return node.Close()
+}
+
+// JoinGlobal makes the site a voting member of the global cluster,
+// reachable through addrs. The first site passes no address and starts
+// the cluster. The global cluster only accepts writes while a majority of
+// all sites is reachable, and every write to it crosses regions.
+//
+// Joining also announces the site's region in the directory, if no other
+// site of the region has done so, which is how sites of other regions
+// find it.
+func (s *Site) JoinGlobal(ctx context.Context, addrs ...string) error {
+	role := msql.WithBootstrap()
+	if len(addrs) > 0 {
+		role = msql.WithJoin(addrs...)
+	}
+	if err := s.open(GlobalCluster, role, msql.WithMigrations(directory)); err != nil {
+		return err
+	}
+	global, _ := s.Global()
+	_, err := global.ExecContext(ctx, "INSERT OR IGNORE INTO region_leads(region, epoch, addr) VALUES(?, 0, ?)",
+		s.cfg.Region, s.Addr(s.cfg.Region))
+	if err != nil {
+		return fmt.Errorf("rmsql: announce region %q: %w", s.cfg.Region, err)
+	}
+	return nil
+}
+
+// lead returns where a region's cluster can be reached and its epoch. It
+// asks for an answer that reflects every completed takeover, since acting
+// on an outdated one would connect to a cluster that was given up.
+func (s *Site) lead(ctx context.Context, region string) (addr string, epoch int, err error) {
+	global, err := s.Global()
+	if err != nil {
+		return "", 0, err
+	}
+	ctx = msql.WithConsistency(ctx, msql.ReadLinearizable)
+	err = global.QueryRowContext(ctx, "SELECT addr, epoch FROM region_leads WHERE region = ?", region).Scan(&addr, &epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, fmt.Errorf("rmsql: no site has announced region %q", region)
+	}
+	return addr, epoch, err
+}
+
+// Follow makes the site a non-voting replica of another region's cluster,
+// which it finds through the directory. Afterwards the site reads that
+// region's data locally, as far behind as MaxStaleness allows, and its
+// writes to that data travel to the region that owns it.
+func (s *Site) Follow(ctx context.Context, region string) error {
+	if region == s.cfg.Region || region == GlobalCluster {
+		return fmt.Errorf("rmsql: site %s cannot follow %q", s.cfg.Name, region)
+	}
+	addr, _, err := s.lead(ctx, region)
+	if err != nil {
+		return err
+	}
+	return s.open(region,
+		msql.WithJoin(addr),
+		msql.WithNonVoter(),
+		msql.WithMaxStaleness(s.cfg.MaxStaleness),
+		msql.WithMigrations(s.cfg.Schema...),
+	)
+}
+
+// Takeover continues a region whose own sites are lost for good, on this
+// site's copy of its data. The site must follow the region and keep its
+// data on disk. Afterwards this site is the region's only voter; the
+// other sites have to call Refollow. The region's former sites, should
+// they return with their old data, cannot reach the continued cluster,
+// but they still form the old one among themselves; erase their data
+// before using them again.
+//
+// The directory decides who takes over: of several sites that try at the
+// same time, one succeeds. It cannot tell a lost region from one that is
+// merely cut off, and a region that is cut off keeps accepting writes
+// from its own sites. Those writes, and any that had not reached this
+// site, are lost. Taking over is therefore a decision for a person.
+func (s *Site) Takeover(ctx context.Context, region string) error {
+	if s.cfg.DataDir == "" {
+		return errors.New("rmsql: a site that keeps its data in memory cannot take over a region")
+	}
+	if s.node(region) == nil || region == s.cfg.Region || region == GlobalCluster {
+		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+	}
+	global, err := s.Global()
+	if err != nil {
+		return err
+	}
+	_, epoch, err := s.lead(ctx, region)
+	if err != nil {
+		return err
+	}
+	// Claim the next epoch. The address is the one the node has now and
+	// keeps, since its port is fixed.
+	res, err := global.ExecContext(ctx, "UPDATE region_leads SET epoch = ?, addr = ? WHERE region = ? AND epoch = ?",
+		epoch+1, s.Addr(region), region, epoch)
+	if err != nil {
+		return fmt.Errorf("rmsql: claim region %q: %w", region, err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("rmsql: region %q was taken over by another site", region)
+	}
+	if err := s.drop(region); err != nil {
+		return err
+	}
+	if err := msql.Recover(s.nodeOptions(region)...); err != nil {
+		return fmt.Errorf("rmsql: take over region %q: %w", region, err)
+	}
+	return s.open(region, msql.WithMigrations(s.cfg.Schema...))
+}
+
+// Refollow reconnects the site to a region after another site took it
+// over. The site discards its copy of the region's data and fetches it
+// again from the site that leads the region now.
+func (s *Site) Refollow(ctx context.Context, region string) error {
+	if err := s.drop(region); err != nil {
+		return err
+	}
+	if s.cfg.DataDir != "" {
+		if err := os.RemoveAll(s.dataDir(region)); err != nil {
+			return fmt.Errorf("rmsql: discard data of region %q: %w", region, err)
+		}
+	}
+	return s.Follow(ctx, region)
+}
+
+// Addr returns the address other sites pass to JoinGlobal or
+// Config.HomeJoin to reach this site's node of the given cluster. It is
+// empty when the site takes no part in that cluster.
+func (s *Site) Addr(cluster string) string {
+	if n := s.node(cluster); n != nil {
+		return n.Addr()
+	}
+	return ""
+}
+
+func (s *Site) node(cluster string) *msql.Node {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodes[cluster]
+}
+
+// Node returns the site's msql node of the given cluster, or nil.
+func (s *Site) Node(cluster string) *msql.Node { return s.node(cluster) }
+
+// Home returns the database of the site's own region. Writes to it are
+// committed without leaving the region.
+// It is nil once the site is closed.
+func (s *Site) Home() *sql.DB {
+	if n := s.node(s.cfg.Region); n != nil {
+		return n.DB()
+	}
+	return nil
+}
+
+// Region returns the database of the given region.
+func (s *Site) Region(region string) (*sql.DB, error) {
+	if n := s.node(region); n != nil && region != GlobalCluster {
+		return n.DB(), nil
+	}
+	return nil, fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+}
+
+// Global returns the database shared by all regions.
+func (s *Site) Global() (*sql.DB, error) {
+	if n := s.node(GlobalCluster); n != nil {
+		return n.DB(), nil
+	}
+	return nil, fmt.Errorf("rmsql: site %s has not joined the global cluster", s.cfg.Name)
+}
+
+// Regions lists the regions whose data the site holds, its own first.
+func (s *Site) Regions() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var others []string
+	for name := range s.nodes {
+		if name != GlobalCluster && name != s.cfg.Region {
+			others = append(others, name)
+		}
+	}
+	sort.Strings(others)
+	return append([]string{s.cfg.Region}, others...)
+}
+
+// Assign records region as the home of tenant. A tenant is assigned once;
+// assigning it again fails. Moving a tenant is more than changing this
+// entry, because its data has to move with it.
+func (s *Site) Assign(ctx context.Context, tenant, region string) error {
+	global, err := s.Global()
+	if err != nil {
+		return err
+	}
+	if _, err := global.ExecContext(ctx, "INSERT INTO tenant_homes(tenant, region) VALUES(?, ?)", tenant, region); err != nil {
+		return fmt.Errorf("rmsql: assign tenant %q: %w", tenant, err)
+	}
+	return nil
+}
+
+// HomeOf returns the region a tenant was assigned to. It reads the site's
+// own copy of the directory, which does not leave the site. Only when the
+// tenant is not found there does it ask the global cluster's leader: the
+// site's copy can be behind by a recent assignment, and for longer than
+// usual while the global cluster elects a leader.
+func (s *Site) HomeOf(ctx context.Context, tenant string) (string, error) {
+	global, err := s.Global()
+	if err != nil {
+		return "", err
+	}
+	const lookup = "SELECT region FROM tenant_homes WHERE tenant = ?"
+	var region string
+	err = global.QueryRowContext(ctx, lookup, tenant).Scan(&region)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = global.QueryRowContext(msql.WithConsistency(ctx, msql.ReadLinearizable), lookup, tenant).Scan(&region)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("%w: %q", ErrNoHome, tenant)
+	}
+	return region, err
+}
+
+// For returns the database that holds a tenant's data, and its region.
+func (s *Site) For(ctx context.Context, tenant string) (*sql.DB, string, error) {
+	region, err := s.HomeOf(ctx, tenant)
+	if err != nil {
+		return nil, "", err
+	}
+	db, err := s.Region(region)
+	return db, region, err
+}
+
+// EachRegion calls fn once per region the site holds data of, with that
+// region's database. It is the way to read across regions: there is no
+// single database to run one query against. It stops at the first error.
+func (s *Site) EachRegion(fn func(region string, db *sql.DB) error) error {
+	for _, region := range s.Regions() {
+		db, err := s.Region(region)
+		if err != nil {
+			return err
+		}
+		if err := fn(region, db); err != nil {
+			return fmt.Errorf("region %s: %w", region, err)
+		}
+	}
+	return nil
+}
+
+// Close shuts down all nodes of the site. The site stays a member of its
+// clusters, as with msql.Node.Close.
+func (s *Site) Close() error {
+	s.mu.Lock()
+	nodes := s.nodes
+	s.nodes = nil
+	s.mu.Unlock()
+	var errs []error
+	for _, n := range nodes {
+		errs = append(errs, n.Close())
+	}
+	return errors.Join(errs...)
+}

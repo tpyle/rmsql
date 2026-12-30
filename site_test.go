@@ -1,0 +1,365 @@
+package rmsql
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tpyle/msql"
+)
+
+var schema = []msql.Migration{{
+	Version: 1,
+	Name:    "orders",
+	SQL:     `CREATE TABLE orders(id TEXT PRIMARY KEY, tenant TEXT NOT NULL, item TEXT NOT NULL)`,
+}}
+
+// startSites opens one site per region and connects them: all vote in
+// the global cluster and each follows the other regions.
+func startSites(ctx context.Context, configs ...Config) (map[string]*Site, error) {
+	sites := make(map[string]*Site)
+	var first *Site
+	for _, cfg := range configs {
+		site, err := Open(cfg)
+		if err != nil {
+			return nil, err
+		}
+		sites[cfg.Region] = site
+		var global []string
+		if first != nil {
+			global = []string{first.Addr(GlobalCluster)}
+		} else {
+			first = site
+		}
+		if err := site.JoinGlobal(ctx, global...); err != nil {
+			return nil, err
+		}
+	}
+	for _, site := range sites {
+		for other := range sites {
+			if other != site.HomeRegion() {
+				if err := site.Follow(ctx, other); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return sites, nil
+}
+
+// placeOrder stores an order with the tenant's home region, from whichever
+// site it is called on.
+func placeOrder(ctx context.Context, site *Site, id, tenant, item string) (string, error) {
+	db, region, err := site.For(ctx, tenant)
+	if err != nil {
+		return "", err
+	}
+	_, err = db.ExecContext(ctx, "INSERT INTO orders(id, tenant, item) VALUES(?, ?, ?)", id, tenant, item)
+	return region, err
+}
+
+// countOrders adds up the orders of all regions as seen from one site.
+func countOrders(ctx context.Context, site *Site) (map[string]int, error) {
+	counts := make(map[string]int)
+	err := site.EachRegion(func(region string, db *sql.DB) error {
+		n, err := orders(ctx, db)
+		counts[region] = n
+		return err
+	})
+	return counts, err
+}
+
+func testCtx(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// freeAddrs hands out a fixed loopback address per cluster.
+func freeAddrs(t *testing.T) func(cluster string) string {
+	var mu sync.Mutex
+	addrs := make(map[string]string)
+	return func(cluster string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		if addr, ok := addrs[cluster]; ok {
+			return addr
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = ln.Close() }()
+		addrs[cluster] = ln.Addr().String()
+		return addrs[cluster]
+	}
+}
+
+func testConfig(region string) Config {
+	return Config{
+		Name:         region + "-1",
+		Region:       region,
+		Schema:       schema,
+		Secret:       "test",
+		MaxStaleness: 500 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Options: []msql.Option{
+			msql.WithHeartbeatTimeout(150 * time.Millisecond),
+			msql.WithElectionTimeout(150 * time.Millisecond),
+		},
+	}
+}
+
+func eventually(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !check() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func orders(ctx context.Context, db *sql.DB) (int, error) {
+	var n int
+	err := db.QueryRowContext(ctx, "SELECT count(*) FROM orders").Scan(&n)
+	return n, err
+}
+
+func TestOpenValidation(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"needs a name":            {Region: "east"},
+		"not a valid region name": {Name: "a"},
+		`"global" is not a valid`: {Name: "a", Region: GlobalCluster},
+	} {
+		if _, err := Open(cfg); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("got %v, want an error mentioning %q", err, name)
+		}
+	}
+}
+
+// TestRouting covers the normal life of three regions kept in memory.
+func TestRouting(t *testing.T) {
+	ctx := testCtx(t)
+	before := runtime.NumGoroutine()
+	sites, err := startSites(ctx, testConfig("east"), testConfig("west"), testConfig("south"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	t.Logf("3 sites, 12 nodes: %d goroutines", runtime.NumGoroutine()-before)
+	east, west, south := sites["east"], sites["west"], sites["south"]
+
+	if west.Name() != "west-1" || west.HomeRegion() != "west" {
+		t.Fatalf("got %q in %q", west.Name(), west.HomeRegion())
+	}
+	if got := west.Regions(); len(got) != 3 || got[0] != "west" || got[1] != "east" || got[2] != "south" {
+		t.Fatalf("regions: %v", got)
+	}
+	if err := east.Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Assign(ctx, "acme", "west"); err == nil {
+		t.Fatal("a tenant must not be assigned twice")
+	}
+	if _, err := east.HomeOf(ctx, "nobody"); !errors.Is(err, ErrNoHome) {
+		t.Fatalf("got %v", err)
+	}
+	if _, _, err := east.For(ctx, "nobody"); !errors.Is(err, ErrNoHome) {
+		t.Fatalf("got %v", err)
+	}
+	eventually(t, "the directory to reach south", func() bool {
+		region, err := south.HomeOf(ctx, "acme")
+		return err == nil && region == "east"
+	})
+
+	// Written from another region, committed by the home region.
+	if region, err := placeOrder(ctx, south, "south-1", "acme", "anvil"); err != nil || region != "east" {
+		t.Fatalf("got %q, %v", region, err)
+	}
+	if id, _ := south.Node("east").Leader(); id != "east-1" {
+		t.Fatalf("east's cluster is led by %q", id)
+	}
+	for _, m := range mustMembers(t, east.Node("east")) {
+		if m.Voter != (m.ID == "east-1") {
+			t.Fatalf("only the region's own site may vote: %+v", m)
+		}
+	}
+	// The writer sees its own write at once, the others a moment later.
+	if n, err := orders(ctx, mustRegion(t, south, "east")); err != nil || n != 1 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	eventually(t, "the order to reach west", func() bool {
+		counts, err := countOrders(ctx, west)
+		return err == nil && counts["east"] == 1 && counts["west"] == 0 && counts["south"] == 0
+	})
+
+	if _, err := east.Region("north"); err == nil {
+		t.Fatal("an unknown region must be reported")
+	}
+	if _, err := east.Region(GlobalCluster); err == nil {
+		t.Fatal("the global cluster is not a region")
+	}
+	if err := east.Follow(ctx, "east"); err == nil {
+		t.Fatal("a site cannot follow its own region")
+	}
+	if err := east.Follow(ctx, "west"); err == nil {
+		t.Fatal("a region is followed once")
+	}
+	if err := east.Follow(ctx, "north"); err == nil || !strings.Contains(err.Error(), "announced") {
+		t.Fatalf("got %v", err)
+	}
+	if err := east.Takeover(ctx, "west"); err == nil || !strings.Contains(err.Error(), "memory") {
+		t.Fatalf("got %v", err)
+	}
+	wantErr := errors.New("stop")
+	if err := east.EachRegion(func(string, *sql.DB) error { return wantErr }); !errors.Is(err, wantErr) {
+		t.Fatalf("got %v", err)
+	}
+
+	if err := east.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if east.Home() != nil || east.Addr("east") != "" {
+		t.Fatal("a closed site has no databases")
+	}
+	if _, err := east.Global(); err == nil {
+		t.Fatal("a closed site has no global database")
+	}
+	if err := east.JoinGlobal(ctx); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func mustRegion(t *testing.T, s *Site, region string) *sql.DB {
+	t.Helper()
+	db, err := s.Region(region)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func mustMembers(t *testing.T, n *msql.Node) []msql.Member {
+	t.Helper()
+	members, err := n.Members()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return members
+}
+
+// TestTakeover loses a region and continues it on another region's copy.
+func TestTakeover(t *testing.T) {
+	ctx := testCtx(t)
+	var configs []Config
+	for _, region := range []string{"east", "west", "south"} {
+		cfg := testConfig(region)
+		cfg.DataDir = t.TempDir()
+		cfg.Bind = freeAddrs(t)
+		configs = append(configs, cfg)
+	}
+	sites, err := startSites(ctx, configs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	east, west, south := sites["east"], sites["west"], sites["south"]
+	if err := east.Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"east-1", "east-2", "east-3"} {
+		if _, err := placeOrder(ctx, east, id, "acme", "anvil"); err != nil {
+			t.Fatalf("order %d: %v", i, err)
+		}
+	}
+	for _, s := range []*Site{west, south} {
+		eventually(t, "the orders to reach "+s.cfg.Name, func() bool {
+			n, err := orders(ctx, mustRegion(t, s, "east"))
+			return err == nil && n == 3
+		})
+	}
+
+	if err := east.Close(); err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	_, err = placeOrder(short, west, "west-1", "acme", "glue")
+	cancel()
+	if !errors.Is(err, msql.ErrNoLeader) {
+		t.Fatalf("got %v", err)
+	}
+	eventually(t, "west to refuse bounded reads of east", func() bool {
+		_, err := orders(ctx, mustRegion(t, west, "east"))
+		return errors.Is(err, msql.ErrStale)
+	})
+
+	// West continues the east region, as a cluster with a new identity.
+	identity := west.Node("east").ClusterID()
+	if err := west.Takeover(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if got := west.Node("east").ClusterID(); got == "" || got == identity {
+		t.Fatalf("the continued cluster has identity %q, before the takeover %q", got, identity)
+	}
+	if err := south.Takeover(ctx, "south"); err == nil {
+		t.Fatal("a site cannot take over its own region")
+	}
+	if id, _ := west.Node("east").Leader(); id != "west-1" {
+		eventually(t, "west to lead east's cluster", func() bool {
+			id, _ := west.Node("east").Leader()
+			return id == "west-1"
+		})
+	}
+	if n, err := orders(ctx, mustRegion(t, west, "east")); err != nil || n != 3 {
+		t.Fatalf("after the takeover west has %d orders of east, %v", n, err)
+	}
+	if region, err := placeOrder(ctx, west, "west-1", "acme", "glue"); err != nil || region != "east" {
+		t.Fatalf("got %q, %v", region, err)
+	}
+
+	// South still follows the cluster that was given up; it cannot reach
+	// the new one until it follows again.
+	short, cancel = context.WithTimeout(ctx, 500*time.Millisecond)
+	_, err = placeOrder(short, south, "south-1", "acme", "rope")
+	cancel()
+	if err == nil {
+		t.Fatal("south must not reach the region before following it again")
+	}
+	if err := south.Refollow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := orders(ctx, mustRegion(t, south, "east")); err != nil || n != 4 {
+		t.Fatalf("after following again south has %d orders of east, %v", n, err)
+	}
+	if _, err := placeOrder(ctx, south, "south-1", "acme", "rope"); err != nil {
+		t.Fatal(err)
+	}
+	members := mustMembers(t, west.Node("east"))
+	if len(members) != 2 {
+		t.Fatalf("members of east's cluster: %+v", members)
+	}
+	for _, m := range members {
+		if m.Voter != (m.ID == "west-1") {
+			t.Fatalf("unexpected member %+v", m)
+		}
+	}
+	// The directory names the site that leads the region now.
+	addr, epoch, err := south.lead(ctx, "east")
+	if err != nil || epoch != 1 || addr != west.Addr("east") {
+		t.Fatalf("lead: %q, %d, %v", addr, epoch, err)
+	}
+}
