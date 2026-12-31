@@ -85,6 +85,19 @@ type Config struct {
 	// Options are added to every node the site opens, for example
 	// timeouts.
 	Options []msql.Option
+	// AutoRefollow makes the site reconnect by itself to a region that
+	// another site took over: it discards its copy of the region's data
+	// and fetches it again, as Refollow does. The value is how often the
+	// site checks; a few seconds is plenty. Zero leaves this to the
+	// program, which calls Refollow.
+	//
+	// Until a site has reconnected it cannot write to the region and
+	// reads data from before the takeover. Turning this on means the site
+	// deletes data without being asked: after a takeover that should not
+	// have happened, copies that were not yet discarded are the only
+	// place where writes made by the region's former sites can still be
+	// found.
+	AutoRefollow time.Duration
 	// Logger receives the logs of all nodes. Nil means slog.Default.
 	Logger *slog.Logger
 }
@@ -100,6 +113,14 @@ type Site struct {
 
 	mu    sync.RWMutex
 	nodes map[string]*msql.Node
+	// refetch holds the regions whose copy was discarded and has not
+	// been fetched again yet.
+	refetch map[string]bool
+
+	// stop ends the background check started by JoinGlobal, and done
+	// reports that it has ended.
+	stop context.CancelFunc
+	done chan struct{}
 }
 
 // Open starts a site and makes it a voting member of its region's
@@ -112,7 +133,7 @@ func Open(cfg Config) (*Site, error) {
 	case cfg.Region == "" || cfg.Region == GlobalCluster:
 		return nil, fmt.Errorf("rmsql: %q is not a valid region name", cfg.Region)
 	}
-	s := &Site{cfg: cfg, nodes: make(map[string]*msql.Node)}
+	s := &Site{cfg: cfg, nodes: make(map[string]*msql.Node), refetch: make(map[string]bool)}
 	role := msql.WithBootstrap()
 	if len(cfg.HomeJoin) > 0 {
 		role = msql.WithJoin(cfg.HomeJoin...)
@@ -194,7 +215,105 @@ func (s *Site) JoinGlobal(ctx context.Context, addrs ...string) error {
 	if err := s.open(GlobalCluster, role, msql.WithMigrations(directory)); err != nil {
 		return err
 	}
-	return s.announce(ctx)
+	if err := s.announce(ctx); err != nil {
+		return err
+	}
+	if s.cfg.AutoRefollow > 0 {
+		s.watch()
+	}
+	return nil
+}
+
+// watch starts the background check for regions that were taken over.
+func (s *Site) watch() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodes == nil {
+		cancel()
+		return
+	}
+	s.stop, s.done = cancel, make(chan struct{})
+	go func() {
+		defer close(s.done)
+		ticker := time.NewTicker(s.cfg.AutoRefollow)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.reconnect(ctx)
+			}
+		}
+	}()
+}
+
+// halt ends the background check and waits for it.
+func (s *Site) halt() {
+	s.mu.RLock()
+	stop, done := s.stop, s.done
+	s.mu.RUnlock()
+	if stop != nil {
+		stop()
+		<-done
+	}
+}
+
+func (s *Site) logger() *slog.Logger {
+	if s.cfg.Logger != nil {
+		return s.cfg.Logger
+	}
+	return slog.Default()
+}
+
+// reconnect follows again every region whose copy at this site belongs to
+// a cluster the region has left behind, and every region whose copy was
+// discarded and not fetched again.
+func (s *Site) reconnect(ctx context.Context) {
+	global, err := s.Global()
+	if err != nil {
+		return
+	}
+	s.mu.RLock()
+	var regions []string
+	for region := range s.refetch {
+		regions = append(regions, region)
+	}
+	followed := make(map[string]*msql.Node)
+	for region, node := range s.nodes {
+		if region != GlobalCluster && region != s.cfg.Region {
+			followed[region] = node
+		}
+	}
+	s.mu.RUnlock()
+	for region, node := range followed {
+		// The site's own copy of the directory answers first; it costs
+		// nothing and is right except for a moment after a takeover.
+		var id string
+		err := global.QueryRowContext(ctx, "SELECT cluster_id FROM regions WHERE region = ?", region).Scan(&id)
+		if err == nil && id != "" && id != node.ClusterID() {
+			regions = append(regions, region)
+		}
+	}
+	for _, region := range regions {
+		// The directory's leader has the last word: this site's copy of
+		// the directory may be behind the copy of the region it holds.
+		st, err := s.lead(ctx, region)
+		if err != nil || len(st.addrs) == 0 {
+			continue
+		}
+		if node := s.node(region); node != nil {
+			if node.ClusterID() == st.clusterID {
+				continue
+			}
+			s.logger().Info("region was taken over; discarding this site's copy and following it again",
+				"region", region, "taken_over_by", st.holder)
+		}
+		if err := s.Refollow(ctx, region); err != nil && ctx.Err() == nil {
+			s.logger().Warn("could not follow region again; will retry", "region", region, "error", err)
+		}
+	}
 }
 
 const upsertSite = `INSERT INTO region_sites(region, site, addr, cluster_id) VALUES(?, ?, ?, ?)
@@ -285,12 +404,19 @@ func (s *Site) Follow(ctx context.Context, region string) error {
 	if len(st.addrs) == 0 {
 		return fmt.Errorf("rmsql: region %q is being taken over by site %s; try again when it has finished", region, st.holder)
 	}
-	return s.open(region,
+	err = s.open(region,
 		msql.WithJoin(st.addrs...),
 		msql.WithNonVoter(),
 		msql.WithMaxStaleness(s.cfg.MaxStaleness),
 		msql.WithMigrations(s.cfg.Schema...),
 	)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.refetch, region)
+	s.mu.Unlock()
+	return nil
 }
 
 // Takeover continues a region whose own sites are lost for good, on this
@@ -448,10 +574,23 @@ func votes(n *msql.Node) bool {
 
 // Refollow reconnects the site to a region after another site took it
 // over. The site discards its copy of the region's data and fetches it
-// again from the site that leads the region now.
+// again from the sites that hold the region now. When fetching fails the
+// copy stays discarded; call Refollow again. Config.AutoRefollow does
+// both without being asked.
 func (s *Site) Refollow(ctx context.Context, region string) error {
-	if err := s.drop(region); err != nil {
-		return err
+	s.mu.Lock()
+	node, again := s.nodes[region], s.refetch[region]
+	if s.nodes == nil || region == s.cfg.Region || region == GlobalCluster || (node == nil && !again) {
+		s.mu.Unlock()
+		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+	}
+	delete(s.nodes, region)
+	s.refetch[region] = true
+	s.mu.Unlock()
+	if node != nil {
+		if err := node.Close(); err != nil {
+			return err
+		}
 	}
 	if s.cfg.DataDir != "" {
 		if err := os.RemoveAll(s.dataDir(region)); err != nil {
@@ -586,6 +725,14 @@ func (s *Site) EachRegion(fn func(region string, db *sql.DB) error) error {
 // cluster, also when it was promoted to a voter there, and discards its
 // copy of the region's data.
 func (s *Site) Unfollow(ctx context.Context, region string) error {
+	s.mu.Lock()
+	again := s.refetch[region]
+	delete(s.refetch, region)
+	s.mu.Unlock()
+	if again {
+		// The copy is gone already; it is only not fetched again.
+		return nil
+	}
 	node := s.node(region)
 	if node == nil || region == s.cfg.Region || region == GlobalCluster {
 		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
@@ -624,6 +771,7 @@ func (s *Site) Unfollow(ctx context.Context, region string) error {
 // the error is returned. The last site of a region cannot leave its
 // region's cluster: the region's data would have no home.
 func (s *Site) Leave(ctx context.Context) error {
+	s.halt()
 	s.mu.Lock()
 	nodes := s.nodes
 	s.nodes = nil
@@ -657,6 +805,7 @@ func (s *Site) Leave(ctx context.Context) error {
 // Close shuts down all nodes of the site. The site stays a member of its
 // clusters, as with msql.Node.Close.
 func (s *Site) Close() error {
+	s.halt()
 	s.mu.Lock()
 	nodes := s.nodes
 	s.nodes = nil

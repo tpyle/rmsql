@@ -52,6 +52,26 @@ Before you take a region over, know this:
 Until the other sites have called `Refollow` they cannot read new data of
 the region or write to it.
 
+### Reconnecting automatically
+
+A site can do this by itself:
+
+```go
+rmsql.Config{
+	// ...
+	AutoRefollow: 5 * time.Second, // how often to check
+}
+```
+
+When it finds that a region it follows was taken over, it discards its
+copy and fetches the data again. If fetching fails it keeps trying.
+
+This is off unless you set it, because the site then deletes data without
+being asked. If a takeover turns out to have been a mistake, copies that
+were not yet discarded are the only place left to find what the region's
+own sites had written. With `AutoRefollow` those copies are gone within
+moments.
+
 ## If a takeover is interrupted
 
 A takeover has two steps: the site claims the region in the directory,
