@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"runtime"
 	"sort"
 	"strings"
@@ -694,4 +695,112 @@ func promote(t *testing.T, disk bool) {
 		n, err := orders(ctx, mustRegion(t, west[2], "east"))
 		return err == nil && n == 2
 	})
+}
+
+// TestLeave removes a site for good and stops following a region.
+func TestLeave(t *testing.T) {
+	ctx := testCtx(t)
+	var sites []*Site
+	for i, name := range []string{"east-1", "east-2", "east-3", "west-1"} {
+		cfg := testConfig(strings.SplitN(name, "-", 2)[0])
+		cfg.Name = name
+		cfg.DataDir = t.TempDir()
+		cfg.Bind = freeAddrs(t)
+		var global []string
+		if i > 0 {
+			global = []string{sites[0].Addr(GlobalCluster)}
+		}
+		if i > 0 && cfg.Region == "east" {
+			cfg.HomeJoin = []string{sites[0].Addr("east")}
+		}
+		site, err := Open(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = site.Close() })
+		if err := site.JoinGlobal(ctx, global...); err != nil {
+			t.Fatal(err)
+		}
+		sites = append(sites, site)
+	}
+	east, west := sites[:3], sites[3]
+	if err := west.Follow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if err := east[0].Follow(ctx, "west"); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Promote(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if err := east[1].Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	ids := func(n *msql.Node) string {
+		var out []string
+		for _, m := range mustMembers(t, n) {
+			out = append(out, m.ID)
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+
+	// West stops following east, where it had a vote.
+	if err := west.Unfollow(ctx, "west"); err == nil {
+		t.Fatal("a site cannot unfollow its own region")
+	}
+	if err := west.Unfollow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Unfollow(ctx, "east"); err == nil {
+		t.Fatal("a region is unfollowed once")
+	}
+	if _, err := west.Region("east"); err == nil {
+		t.Fatal("west still has a database of east")
+	}
+	if got := ids(east[1].Node("east")); got != "east-1 east-2 east-3" {
+		t.Fatalf("members of east: %s", got)
+	}
+	if st, err := east[1].lead(ctx, "east"); err != nil || len(st.addrs) != 3 {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+	if _, err := os.Stat(west.dataDir("east")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("west kept its copy of east: %v", err)
+	}
+	if err := west.Follow(ctx, "east"); err != nil {
+		t.Fatalf("following again: %v", err)
+	}
+
+	// The site that started everything leaves for good.
+	if err := east[0].Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := east[0].Leave(ctx); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("got %v", err)
+	}
+	if got := ids(east[1].Node(GlobalCluster)); got != "east-2 east-3 west-1" {
+		t.Fatalf("members of the global cluster: %s", got)
+	}
+	if got := ids(east[1].Node("east")); got != "east-2 east-3 west-1" {
+		t.Fatalf("members of east: %s", got)
+	}
+	if got := ids(west.Node("west")); got != "west-1" {
+		t.Fatalf("members of west: %s", got)
+	}
+	st, err := west.lead(ctx, "east")
+	if err != nil || len(st.addrs) != 2 {
+		t.Fatalf("lead: %+v, %v", st, err)
+	}
+	if _, err := placeOrder(ctx, west, "west-1", "acme", "anvil"); err != nil {
+		t.Fatal(err)
+	}
+
+	// With one more site gone for good the global cluster still has a
+	// majority, which it would not have had with four listed members.
+	if err := east[2].Leave(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Assign(ctx, "globex", "west"); err != nil {
+		t.Fatal(err)
+	}
 }

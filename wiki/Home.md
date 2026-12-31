@@ -45,3 +45,11 @@ db, region, err := site.For(ctx, "acme")
 
 Every node needs a port of its own, so a site with three regions and the
 global cluster listens on four. `Bind` chooses them.
+
+## Shutting down
+
+- `Close` stops a site that will come back, for example for a restart.
+- `Leave` removes a site for good. Always use it when an instance goes
+  away permanently: shared data can only be written while a majority of
+  all sites that have not left is reachable.
+- `Unfollow` drops a site's copy of one region.
