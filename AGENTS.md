@@ -10,7 +10,7 @@ msql cluster per region plus one global cluster. Module:
 | Path | Purpose |
 |---|---|
 | `doc.go` | Package documentation. |
-| `site.go` | Everything: `Config`, `Site`, `Open`, `JoinGlobal`, `Follow`, `Promote`, `Takeover`, `Refollow`, the database accessors and the tenant directory (`Assign`, `HomeOf`, `For`). |
+| `site.go` | Everything: `Config`, `Site`, `Open`, `JoinGlobal`, `Follow`, `Promote`, `Unfollow`, `Takeover`, `Refollow`, `Leave`, the database accessors and the tenant directory (`Assign`, `HomeOf`, `For`). |
 | `site_test.go` | Integration tests with real nodes on loopback, and the helpers `startSites`, `placeOrder`, `countOrders`. |
 | `bench_test.go` | Benchmarks. |
 | `examples/regions/` | Three regions in one process. |
@@ -65,8 +65,12 @@ msql cluster per region plus one global cluster. Module:
   a join. That happens in the background after `msql.Open` returned, so
   `Promote` polls `Members` until the node votes, then lists the site in
   `region_sites`. No msql change was needed.
-- Known gaps: sites are never removed from `region_sites`; a voter
-  cannot be demoted and a region cannot be unfollowed; a site restarted with its data has to call
+- `Leave` and `Unfollow` delete the site's `region_sites` rows before
+  the nodes leave, so no site is sent to a node on its way out. `Leave`
+  leaves the global cluster last, because it needs it for that delete.
+- Known gaps: a lost site cannot be removed by another site (directory
+  row and cluster memberships stay); a voter cannot be demoted in
+  place; a site restarted with its data has to call
   `JoinGlobal` and `Follow` again in the same way as at first start.
 
 ## Conventions

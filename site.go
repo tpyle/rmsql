@@ -582,6 +582,78 @@ func (s *Site) EachRegion(fn func(region string, db *sql.DB) error) error {
 	return nil
 }
 
+// Unfollow makes the site stop following a region: it leaves the region's
+// cluster, also when it was promoted to a voter there, and discards its
+// copy of the region's data.
+func (s *Site) Unfollow(ctx context.Context, region string) error {
+	node := s.node(region)
+	if node == nil || region == s.cfg.Region || region == GlobalCluster {
+		return fmt.Errorf("rmsql: site %s does not follow region %q", s.cfg.Name, region)
+	}
+	// Only voters are listed in the directory. The entry goes first, so
+	// that no site is sent to a node that is about to leave.
+	if votes(node) {
+		global, err := s.Global()
+		if err != nil {
+			return err
+		}
+		if _, err := global.ExecContext(ctx, "DELETE FROM region_sites WHERE region = ? AND site = ?", region, s.cfg.Name); err != nil {
+			return fmt.Errorf("rmsql: remove site %s from region %q: %w", s.cfg.Name, region, err)
+		}
+	}
+	s.mu.Lock()
+	delete(s.nodes, region)
+	s.mu.Unlock()
+	err := node.Leave(ctx)
+	if s.cfg.DataDir != "" {
+		err = errors.Join(err, os.RemoveAll(s.dataDir(region)))
+	}
+	if err != nil {
+		return fmt.Errorf("rmsql: unfollow region %q: %w", region, err)
+	}
+	return nil
+}
+
+// Leave removes the site for good: from the directory, from every
+// region's cluster and from the global cluster, and shuts it down. Use it
+// when the instance goes away permanently; a site that is only restarted
+// uses Close. The global cluster needs a majority of all sites that have
+// not left, so sites that are gone and never left make it more fragile.
+//
+// The site is shut down even when leaving fails in part, in which case
+// the error is returned. The last site of a region cannot leave its
+// region's cluster: the region's data would have no home.
+func (s *Site) Leave(ctx context.Context) error {
+	s.mu.Lock()
+	nodes := s.nodes
+	s.nodes = nil
+	s.mu.Unlock()
+	if nodes == nil {
+		return errors.New("rmsql: site is closed")
+	}
+	var errs []error
+	global := nodes[GlobalCluster]
+	if global != nil {
+		if _, err := global.DB().ExecContext(ctx, "DELETE FROM region_sites WHERE site = ?", s.cfg.Name); err != nil {
+			errs = append(errs, fmt.Errorf("rmsql: remove site %s from the directory: %w", s.cfg.Name, err))
+		}
+	}
+	for cluster, n := range nodes {
+		if cluster == GlobalCluster {
+			continue
+		}
+		if err := n.Leave(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("rmsql: leave cluster %q: %w", cluster, err))
+		}
+	}
+	if global != nil {
+		if err := global.Leave(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("rmsql: leave the global cluster: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Close shuts down all nodes of the site. The site stays a member of its
 // clusters, as with msql.Node.Close.
 func (s *Site) Close() error {
