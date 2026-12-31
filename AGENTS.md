@@ -68,6 +68,15 @@ msql cluster per region plus one global cluster. Module:
 - `Leave` and `Unfollow` delete the site's `region_sites` rows before
   the nodes leave, so no site is sent to a node on its way out. `Leave`
   leaves the global cluster last, because it needs it for that delete.
+- `Config.AutoRefollow` (opt-in, the user's decision: it deletes data
+  unasked) starts a ticker goroutine in `JoinGlobal` (`Site.watch`,
+  ended by `halt` in `Close` and `Leave`). `reconnect` compares each
+  followed node's cluster identity with the site's local copy of the
+  directory, then confirms with a linearizable read before discarding
+  anything: the local directory can be behind the region copy the site
+  holds, and acting on it alone would discard a good copy over and
+  over. `Site.refetch` marks regions whose copy was discarded and not
+  fetched again; `Refollow` and the ticker both pick them up.
 - Known gaps: a lost site cannot be removed by another site (directory
   row and cluster memberships stay); a voter cannot be demoted in
   place; a site restarted with its data has to call

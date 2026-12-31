@@ -12,6 +12,8 @@
 - **A voter cannot be turned back into a replica** directly. `Unfollow`
   the region and `Follow` it again.
 - **The last site of a region cannot leave it.**
+- **Sites do not reconnect after a takeover by themselves** unless
+  `Config.AutoRefollow` is set.
 - **Takeover is manual**, and can lose writes. See
   [Losing a region](Losing-a-Region.md).
 - **Region names** must not be `global`, and a site's name must be unique

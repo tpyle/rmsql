@@ -804,3 +804,126 @@ func TestLeave(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAutoRefollow checks that sites which ask for it reconnect to a
+// region after a takeover without being told, and fetch a copy again
+// that was discarded and could not be fetched at the time.
+func TestAutoRefollow(t *testing.T) {
+	ctx := testCtx(t)
+	var configs []Config
+	for _, region := range []string{"east", "west", "south", "north"} {
+		cfg := testConfig(region)
+		cfg.DataDir = t.TempDir()
+		cfg.Bind = freeAddrs(t)
+		if region != "north" {
+			cfg.AutoRefollow = 50 * time.Millisecond
+		}
+		configs = append(configs, cfg)
+	}
+	sites, err := startSites(ctx, configs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range sites {
+		t.Cleanup(func() { _ = s.Close() })
+	}
+	east, west, south, north := sites["east"], sites["west"], sites["south"], sites["north"]
+	if err := east.Assign(ctx, "acme", "east"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := placeOrder(ctx, east, "east-1", "acme", "anvil"); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []*Site{west, south, north} {
+		eventually(t, "the order to reach "+s.Name(), func() bool {
+			n, err := orders(ctx, mustRegion(t, s, "east"))
+			return err == nil && n == 1
+		})
+	}
+	// Nothing is discarded while nothing was taken over.
+	before := south.Node("east")
+	time.Sleep(200 * time.Millisecond)
+	if before == nil || before != south.Node("east") {
+		t.Fatal("south reconnected without a reason")
+	}
+
+	if err := east.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := west.Takeover(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	want := west.Node("east").ClusterID()
+	eventually(t, "south to follow east again", func() bool {
+		n := south.Node("east")
+		return n != nil && n.ClusterID() == want
+	})
+	if _, err := placeOrder(ctx, south, "south-1", "acme", "rope"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := orders(ctx, mustRegion(t, south, "east")); err != nil || n != 2 {
+		t.Fatalf("got %d, %v", n, err)
+	}
+	// The site that took over keeps its copy, and a site that did not ask
+	// to reconnect keeps its old one.
+	if west.Node("east").ClusterID() != want {
+		t.Fatal("west discarded the region it took over")
+	}
+	if id := north.Node("east").ClusterID(); id == want || id == "" {
+		t.Fatalf("north reconnected without being asked to: %q", id)
+	}
+
+	// A copy that was discarded and not fetched again is fetched later.
+	if err := south.drop("east"); err != nil {
+		t.Fatal(err)
+	}
+	south.mu.Lock()
+	south.refetch["east"] = true
+	south.mu.Unlock()
+	eventually(t, "south to fetch east again", func() bool {
+		n := south.Node("east")
+		return n != nil && n.ClusterID() == want
+	})
+	south.mu.RLock()
+	pending := len(south.refetch)
+	south.mu.RUnlock()
+	if pending != 0 {
+		t.Fatal("the region is still marked as not fetched")
+	}
+
+	// By hand: a discarded copy can be given up or fetched.
+	if err := north.drop("east"); err != nil {
+		t.Fatal(err)
+	}
+	north.mu.Lock()
+	north.refetch["east"] = true
+	north.mu.Unlock()
+	if err := north.Refollow(ctx, "east"); err != nil {
+		t.Fatal(err)
+	}
+	if north.Node("east").ClusterID() != want {
+		t.Fatal("north did not reach the continued region")
+	}
+	north.mu.Lock()
+	north.refetch["west"] = true
+	north.mu.Unlock()
+	if err := north.Unfollow(ctx, "west"); err != nil {
+		t.Fatal(err)
+	}
+	if err := north.Refollow(ctx, "nowhere"); err == nil {
+		t.Fatal("an unknown region must be reported")
+	}
+	if err := north.Refollow(ctx, "north"); err == nil {
+		t.Fatal("a site cannot follow its own region again")
+	}
+
+	// Closing ends the check.
+	if err := south.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-south.done:
+	default:
+		t.Fatal("the background check outlived the site")
+	}
+}
